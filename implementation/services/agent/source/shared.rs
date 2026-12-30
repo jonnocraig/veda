@@ -45,6 +45,9 @@ pub struct Shared {
     /// order of [`Service::ALL`].
     service_keys: [Option<String>; 2],
     endpoints: [String; 2],
+    /// Where the user's own server is ([`Service::Server`]), as the kernel
+    /// command line says (`agent.server=`): nowhere without it.
+    server: String,
     /// The keys that came with the system ([`keys`]), in the same order:
     /// each counts until the user stores another, or removes it.
     came: [Option<String>; 2],
@@ -282,6 +285,7 @@ impl Shared {
             config,
             service_keys,
             endpoints: Service::ALL.map(|service| service.address().to_string()),
+            server: String::new(),
             came,
             memory,
             permissions,
@@ -312,18 +316,22 @@ impl Shared {
     /// The key for `service`, if there is one: the user's, or the one that
     /// came with the system.
     pub fn service_key(&self, service: Service) -> Option<&str> {
-        self.service_keys[service as usize].as_deref()
+        self.service_keys.get(service as usize)?.as_deref()
     }
 
     /// Whether the key for `service` is the one that came with the system.
     pub fn key_came(&self, service: Service) -> bool {
         let key = self.service_key(service);
-        key.is_some() && key == self.came[service as usize].as_deref()
+        key.is_some() && key == self.came.get(service as usize).and_then(Option::as_deref)
     }
 
     /// Stores (or removes) the user's key for `service`, and tells the
     /// main loop.
     pub fn set_service_key(&mut self, service: Service, key: Option<String>) {
+        // (None is kept for a server of the user's, which is sent none.)
+        if !service.keyed() {
+            return;
+        }
         let file = keys::file(service);
         match &key {
             Some(k) => {
@@ -341,21 +349,32 @@ impl Shared {
         self.signal_change();
     }
 
-    /// Where `service` is asked.
+    /// Where `service` is asked: nowhere (`""`) for a server of the user's
+    /// whose address was not given.
     pub fn endpoint(&self, service: Service) -> &str {
-        &self.endpoints[service as usize]
+        self.endpoints.get(service as usize).unwrap_or(&self.server)
     }
 
-    /// Has `service` asked at `endpoint`: a test's stand-in for it.
+    /// Has `service` asked at `endpoint`: a test's stand-in for it, or
+    /// where the user's own server is.
     pub fn set_endpoint(&mut self, service: Service, endpoint: &str) {
-        self.endpoints[service as usize] = endpoint.trim_end_matches('/').to_string();
+        let endpoint = endpoint.trim_end_matches('/').to_string();
+        match self.endpoints.get_mut(service as usize) {
+            Some(asked) => *asked = endpoint,
+            None => self.server = endpoint,
+        }
     }
 
     /// The key a request to `service` carries: the user's key for it at
     /// the service's own address, and the word "test" anywhere else, where
     /// the user's key never goes. `None` where the service itself would be
-    /// asked and no key is stored.
+    /// asked and no key is stored. A server of the user's is asked without
+    /// one (what is returned for it is not sent, `Service::request`):
+    /// `None` where its address was not given.
     pub fn sent_key(&self, service: Service) -> Option<String> {
+        if !service.keyed() {
+            return (!self.server.is_empty()).then(String::new);
+        }
         if service.own(self.endpoint(service)) {
             self.service_key(service).map(str::to_string)
         } else {
@@ -365,7 +384,7 @@ impl Shared {
 
     /// Whether the agent has what it needs to ask the language model it
     /// is set to think with: nothing for one on this computer, a key for
-    /// a service's.
+    /// a service's, its address for a server of the user's.
     pub fn can_ask(&self) -> bool {
         match self.config.service() {
             Some(service) => self.sent_key(service).is_some(),

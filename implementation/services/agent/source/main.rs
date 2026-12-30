@@ -406,9 +406,10 @@ fn run() -> i32 {
     let mut test: Option<String> = None;
     for a in runtime::env::args().iter().skip(1) {
         wake_at_start |= a == "agent.wake";
-        // A test has the agent think with a model of a service's, by
-        // default the one the service is asked for first:
-        // `agent.think=anthropic`, `agent.think=openai:gpt-5`.
+        // The agent thinks with a model of a service's, by default the one
+        // the service is asked for first, as a test has it, or with one of
+        // the user's own server: `agent.think=anthropic`,
+        // `agent.think=openai:gpt-5`, `agent.think=server:local`.
         if let Some(set) = a.strip_prefix("agent.think=") {
             let (provider, model) = set.split_once(':').unwrap_or((set, ""));
             if let Some(service) = Service::of(provider) {
@@ -432,6 +433,18 @@ fn run() -> i32 {
             {
                 println!("asking {} at {}", service.name(), e);
                 stand_ins.push((service, e.to_string()));
+            }
+        }
+        // Where the user's own server is, which speaks OpenAI's Chat
+        // Completions and is asked without a key:
+        // `agent.server=http://192.0.2.10:8080`. The agent thinks with its
+        // model where `agent.think=server:NAME` says so.
+        if let Some(address) = a.strip_prefix("agent.server=") {
+            if Service::valid_address(address) {
+                println!("asking {} at {}", Service::Server.name(), address);
+                stand_ins.push((Service::Server, address.to_string()));
+            } else {
+                println!("agent.server= takes an address such as http://192.0.2.10:8080: what it was given is none");
             }
         }
         // A test's stand-in for Anthropic's service, which also gives the
@@ -472,6 +485,10 @@ fn run() -> i32 {
             s.set_endpoint(*service, endpoint);
         }
         let with = match s.config.service() {
+            Some(service) if !service.keyed() && s.endpoint(service).is_empty() => {
+                format!("{}'s, whose address was not given", service.name())
+            }
+            Some(service) if !service.keyed() => format!("{}'s, at {}", service.name(), s.endpoint(service)),
             Some(service) if s.key_came(service) => format!("{}'s, with the system's key", service.name()),
             Some(service) if s.service_key(service).is_some() => format!("{}'s, key set", service.name()),
             Some(service) => format!("{}'s, no key yet", service.name()),

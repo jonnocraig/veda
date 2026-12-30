@@ -294,7 +294,8 @@ impl agent::Server for Session<'_> {
     }
 
     fn set_service_key(&mut self, service: String, key: String) -> Result<(), AgentError> {
-        let service = Service::of(&service).ok_or(AgentError::NotFound)?;
+        // (A server of the user's is asked without one.)
+        let service = Service::of(&service).filter(|service| service.keyed()).ok_or(AgentError::NotFound)?;
         let key = key.trim().to_string();
         let mut s = self.admin.shared.lock();
         if key.is_empty() {

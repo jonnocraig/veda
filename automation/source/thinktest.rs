@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Stand-ins for the language model services the agent may think with
-//! (Anthropic's and OpenAI's; `agent::think`): offline, free and
-//! deterministic.
+//! (Anthropic's and OpenAI's, and a server of the user's own;
+//! `agent::think`): offline, free and deterministic.
 //!
 //! The host web server answers for them under `/v1/` ([`answer`]); the
 //! agent in Veda is pointed at it with `agent.anthropic=http://{web}` or
@@ -30,6 +30,14 @@
 //!   pictures.
 //! * **The models** (`GET /v1/models`), in the form of whichever service
 //!   the key's header is of.
+//! * **A server of the user's own** (under `/v1/own`, where
+//!   `agent.server=http://{web}/v1/own` points the agent, with the paths
+//!   of OpenAI's after it): what OpenAI's takes, but no key, which it
+//!   refuses as nothing real would, so that one sent there fails a test;
+//!   and no pictures, in the words of a server whose model sees none. An
+//!   answer begins with a comment line, as a server says that it is there
+//!   while it loads its model, and `status 503 …` is answered as such a
+//!   server says that it is busy: in plain text.
 //!
 //! What is read ahead (Anthropic, `max_tokens` 0) is answered with nothing.
 //! What else they answer goes by what the user wrote last:
@@ -79,6 +87,9 @@ use serde_json::{Value, json};
 pub const PREFIX: &[u8] = b"/v1/";
 /// The key a stand-in is sent.
 const KEY: &str = "test";
+/// What the stand-in for a server of the user's own says while it is busy,
+/// in plain text.
+const LOADING: &str = "Loading model";
 /// The version of Anthropic's API the stand-in speaks.
 const VERSION: &str = "2026-10-21";
 /// The most of a request that is read.
@@ -517,6 +528,10 @@ fn route(head: &str, body: &[u8], hold: &mut dyn FnMut(usize) -> Option<String>)
         ("POST", "/v1/messages") => return anthropic(head, body, hold),
         ("POST", "/v1/chat/completions") => openai(head, body),
         ("GET", "/v1/models") => models(head),
+        ("POST", "/v1/own/v1/chat/completions") => own(head).unwrap_or_else(|| completions(body, false)),
+        ("GET", "/v1/own/v1/models") => own(head).unwrap_or_else(|| {
+            Answer::json(&json!({ "object": "list", "data": [{ "id": "local", "object": "model" }] }))
+        }),
         ("GET", "/v1/turns") => turn(query.split('&').find_map(|part| part.strip_prefix("after=")?.parse().ok())),
         _ => Answer::refusal(404, "not_found_error", "there is nothing at this address"),
     })
@@ -1063,10 +1078,38 @@ fn openai(head: &str, body: &[u8]) -> Answer {
     if header(head, "authorization") != Some("Bearer test") {
         return Answer::refusal(401, "invalid_request_error", "Incorrect API key provided");
     }
+    completions(body, true)
+}
+
+/// What the stand-in for a server of the user's own refuses a request
+/// for: a key, the tests' word for one too. No key goes there.
+fn own(head: &str) -> Option<Answer> {
+    let key = ["authorization", "x-api-key"].into_iter().find(|name| header(head, name).is_some())?;
+    Some(Answer::refusal(400, "invalid_request_error", &format!("{key}: a key was sent to the user's own server")))
+}
+
+/// What is wrong with a request to a server whose model sees no pictures,
+/// in the words of llama.cpp's: a picture in it, or the function that
+/// shows them offered.
+fn blind_flaw(request: &Value) -> Option<String> {
+    let mut offered = request["tools"].as_array().into_iter().flatten();
+    if offered.any(|tool| tool["function"]["name"] == "look_at_pictures") {
+        return Some(String::from("look_at_pictures was offered to a model that sees no pictures"));
+    }
+    let messages = request["messages"].as_array().into_iter().flatten();
+    let mut parts = messages.filter_map(|message| message["content"].as_array()).flatten();
+    parts.any(|part| part["type"] == "image_url").then(|| {
+        String::from("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj")
+    })
+}
+
+/// Answers a request for a turn in OpenAI's form: of OpenAI's stand-in,
+/// whose models see, or of the stand-in for a server of the user's own.
+fn completions(body: &[u8], sees: bool) -> Answer {
     let Ok(request) = serde_json::from_slice::<Value>(body) else {
         return Answer::refusal(400, "invalid_request_error", "the request is not JSON");
     };
-    if let Some(flaw) = openai_flaw(&request) {
+    if let Some(flaw) = openai_flaw(&request).or_else(|| blind_flaw(&request).filter(|_| !sees)) {
         return Answer::refusal(400, "invalid_request_error", &flaw);
     }
     let messages = request["messages"].as_array().map_or(&[][..], Vec::as_slice);
@@ -1089,15 +1132,26 @@ fn openai(head: &str, body: &[u8]) -> Answer {
     let system = messages.first().filter(|m| m["role"] == "system").and_then(|m| m["content"].as_str());
     keep(system.unwrap_or_default(), &names, std::slice::from_ref(last), false);
     let rule = rule(text, result, tools, messages.len(), model);
-    if let Rule::Status(code) = rule {
-        return status(code);
+    match rule {
+        // A server of the user's that is busy says so in plain text.
+        Rule::Status(503) if !sees => {
+            return Answer { status: 503, kind: "text/plain", parts: vec![(Duration::ZERO, String::from(LOADING))] };
+        }
+        Rule::Status(code) => return status(code),
+        _ => {}
     }
     let piece = |delta: Value, finish: Value| {
         let chunk = json!({ "id": "chatcmpl-stand-in", "object": "chat.completion.chunk", "model": model,
             "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] });
         format!("data: {chunk}\n\n")
     };
-    let mut parts = vec![(Duration::ZERO, piece(json!({ "role": "assistant", "content": "" }), Value::Null))];
+    let mut parts = Vec::new();
+    if !sees {
+        // As such a server says that it is there while it loads its
+        // model: a comment line, which is no event.
+        parts.push((Duration::ZERO, String::from(": the model is loading\n\n")));
+    }
+    parts.push((Duration::ZERO, piece(json!({ "role": "assistant", "content": "" }), Value::Null)));
     let finish = match &rule {
         Rule::Say { words, slowly } => {
             parts.extend(
@@ -1561,6 +1615,56 @@ mod tests {
             assert!(answer.text().contains(said), "{said}: {}", answer.text());
         }
         assert_eq!(respond("POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer sk-real", b"{}").status, 401);
+    }
+
+    /// The stand-in for a server of the user's own takes what OpenAI's
+    /// does, without a key and without pictures.
+    #[test]
+    fn the_users_own_servers_stand_in_takes_no_key_and_no_pictures() {
+        const OWN: &str = "POST /v1/own/v1/chat/completions HTTP/1.1\r\nHost: h";
+        let asked = |messages: Value, tool: &str| {
+            json!({ "model": "local", "stream": true, "stream_options": { "include_usage": true },
+                "messages": messages, "tools": [{ "type": "function", "function": { "name": tool } }] })
+        };
+        let system = json!({ "role": "system", "content": "Be brief." });
+        let hello = json!({ "role": "user", "content": "[Sunday 20 December 2026, 18:02]\nHello there" });
+        let answer = respond(OWN, asked(json!([system, hello]), "get_status").to_string().as_bytes());
+        // It says that it is there before it answers: a comment line.
+        assert!(answer.text().starts_with(": the model is loading\n\ndata: "), "{}", answer.text());
+        assert!(answer.text().ends_with("data: [DONE]\n\n"));
+        let said: String =
+            events(&answer).iter().filter_map(|e| e["choices"][0]["delta"]["content"].as_str()).collect();
+        assert_eq!(said, "You said: Hello there [2 messages; local; it was Sunday 20 December 2026, 18:02]");
+        // A key, of whatever kind, is refused: none goes there.
+        for key in ["Authorization: Bearer test", "authorization: Bearer sk-real", "x-api-key: test"] {
+            let head = format!("{OWN}\r\n{key}");
+            let answer = respond(&head, asked(json!([system, hello]), "get_status").to_string().as_bytes());
+            assert_eq!(answer.status, 400, "{key}");
+            assert!(answer.text().contains("a key was sent to the user's own server"), "{}", answer.text());
+            let models = format!("GET /v1/own/v1/models HTTP/1.1\r\n{key}");
+            assert_eq!(respond(&models, b"").status, 400, "{key}");
+        }
+        assert!(respond("GET /v1/own/v1/models HTTP/1.1\r\nHost: h", b"").text().contains("\"id\":\"local\""));
+        // Its model sees no pictures: none is taken, nor the function
+        // that shows them.
+        let picture =
+            json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", jpeg(8, 5)) } });
+        let shown = json!({ "role": "user", "content": [{ "type": "text", "text": "~/a.jpg:" }, picture] });
+        let answer = respond(OWN, asked(json!([system, shown]), "get_status").to_string().as_bytes());
+        assert_eq!(answer.status, 400);
+        assert!(answer.text().contains("image input is not supported"), "{}", answer.text());
+        let answer = respond(OWN, asked(json!([system, hello]), "look_at_pictures").to_string().as_bytes());
+        assert_eq!(answer.status, 400);
+        // OpenAI's takes both.
+        let answer = respond(OPENAI, asked(json!([system, shown]), "look_at_pictures").to_string().as_bytes());
+        assert_eq!(answer.status, 200, "{}", answer.text());
+        // Busy, it says so in plain text; what else it refuses, as OpenAI
+        // does.
+        let busy = json!({ "role": "user", "content": "status 503 now" });
+        let answer = respond(OWN, asked(json!([system, busy]), "get_status").to_string().as_bytes());
+        assert_eq!((answer.status, answer.kind, answer.text().as_str()), (503, "text/plain", "Loading model"));
+        let answer = respond(OPENAI, asked(json!([system, busy]), "get_status").to_string().as_bytes());
+        assert_eq!((answer.status, answer.kind), (503, "application/json"));
     }
 
     #[test]

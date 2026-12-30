@@ -614,7 +614,9 @@ at all. Which voice and which listener is not a setting.
 ## A service's model
 
 The agent can think with a model of Anthropic's or of OpenAI's, which it
-asks itself: the provider `anthropic` or `openai` in its settings. As
+asks itself: the provider `anthropic` or `openai` in its settings; or with
+one on [a server of your own](#a-server-of-your-own), the provider
+`server`. As
 with a model on this computer, the conversation is by voice
 where the voice and the listener are on this computer
 ([By voice on this computer](#by-voice-on-this-computer)), and in writing
@@ -626,7 +628,7 @@ computer.
 
 | Part | What it does |
 |------|--------------|
-| `implementation/services/agent/source/think.rs` | The two services' protocols: the request for a turn, the answer read event by event, the models a key may use, why a request was refused |
+| `implementation/services/agent/source/think.rs` | The two services' protocols, and what a server of your own is sent: the request for a turn, the answer read event by event, the models a key may use, why a request was refused |
 | `implementation/services/agent/source/remote.rs` | A thread that sends a request and hands the answer to the agent's loop as it arrives |
 | `implementation/services/agent/source/chat.rs` | The conversation: the turns, the functions called, what is said |
 | `implementation/services/agent/source/keys.rs` | Where the keys are, and which one counts: the user's, or the one that came with the system |
@@ -670,7 +672,8 @@ protocols itself and uses none of their libraries.
   (`anthropic-key`, `openai-key`) and shown again by its last characters
   alone; or it [came with the system](#a-key-that-comes-with-the-system).
   It goes to `api.anthropic.com` or `api.openai.com` and nowhere
-  else; a test's stand-in is sent the word `test`. The service says
+  else; a test's stand-in is sent the word `test`, and a server of your
+  own nothing. The service says
   whether it takes the key by listing its models, which Settings shows.
 * **While the network comes up** (as Veda starts, or a cable has just
   been put in), a request that finds no network is sent again, for ten
@@ -679,11 +682,81 @@ protocols itself and uses none of their libraries.
 * **What is bounded**: a conversation is kept within about 200,000
   characters (a picture counts by its size in pixels) and sixteen
   pictures, an answer within 8 MiB, one event of it within 1 MiB; a
-  service that says nothing for two minutes is given up.
+  service that says nothing for two minutes is given up (a server of
+  your own after ten).
 
 A refusal by the service is said in plain words: a key it does not
 accept, a model the key may not use, too many requests, no credit left,
 or a service that cannot answer just now.
+
+### A server of your own
+
+The agent can think with a model on a server of yours that speaks OpenAI's
+Chat Completions, as llama.cpp's server, Ollama, vLLM, LM Studio and
+others do. Where the server is, and what it calls its model, is said on
+the kernel command line:
+
+```text
+agent.server=http://192.0.2.10:8080 agent.think=server:local
+```
+
+* **`agent.server=`** is the server's address: `http://` or `https://`, a
+  host, and a port and a path where it has them. The agent asks
+  `POST /v1/chat/completions` there, and nothing else. An address with a
+  name and a password, a query or a fragment in it is not taken, and the
+  log says so.
+* **`agent.think=server:NAME`** has the agent think with the model the
+  server calls NAME; `agent.think=server` alone asks for `default`, which
+  a server with one model answers with the one it has. The two hold from
+  the start, whatever Settings had stored, until **Settings → Agent →
+  Language model** chooses another; at the next start they hold again.
+
+They are the `cmdline=` line's in `VEDA/BOOT.CFG`, a text file on the boot
+partition of a stick or of an installed system, and a build puts them
+there with `--cmdline`:
+
+```bash
+cargo automation iso --no-speech --cmdline "agent.server=http://10.0.2.100:8080 agent.think=server:local"
+```
+
+That address is one of QEMU's own: its user network forwards one to a
+server on the host or beyond it (`guestfwd=tcp:10.0.2.100:8080-tcp:HOST:PORT`
+in `-netdev user`), which a machine with no other way out can still ask.
+
+* **No key.** The server is asked without one: the request has no
+  `Authorization` header, and a key for Anthropic or OpenAI never goes
+  there, as it goes to its service's own address alone. A server that
+  wants a key is not asked yet.
+* **Plain HTTP** is taken, for a server on this computer's own network.
+  Whoever is on the network between then reads the conversation: over a
+  network you do not trust, give the server HTTPS.
+* **What it is sent** is what OpenAI is: `model`, `messages` (the
+  instructions as `system`, the turns as `user` and `assistant`, a call as
+  `tool_calls` and what came of it as `tool`), the functions as `tools`,
+  and `stream` with `stream_options.include_usage`. No pictures: whether
+  its model sees is not known, so the function that shows pictures is not
+  offered, and no `image_url` part is sent.
+* **What it answers** is read as OpenAI's stream is. What a model thinks
+  apart from its answer (`reasoning_content`) is passed over; llama.cpp's
+  `timings` say how fast it went, in the log.
+* **A slow server** is waited for: ten minutes for an answer to begin,
+  as it may load its model first and read the conversation on processors,
+  and ten minutes of silence in the middle of one. Whatever it sends
+  counts as a sign of life once the answer has begun (after the status
+  line and the headers): a comment line of the stream (`: loading`), an
+  event with nothing in it. Before that only the wait itself counts.
+* **Room.** Its model is given as much of the conversation as one on this
+  computer: about 12,000 characters, beside the instructions and the
+  functions, which lead every request. The log says how large a request is
+  (`asking NAME of your server's (N bytes)`); a server whose context is
+  smaller refuses it.
+* **What it refuses** is said with its status and its own words, a line of
+  them, whether plain text or OpenAI's form of an error:
+  `Your server did not answer: 503 Loading model.`
+* **Settings** says that the agent thinks with a model on a server of your
+  own, and can choose another model; it neither shows nor sets the
+  address, which the kernel command line alone gives. Without it, an agent
+  set to `server` says that it was not told where the server is.
 
 ### A key that comes with the system
 
@@ -754,7 +827,7 @@ the service at your cost. For Anthropic, in the
 | Name | What the agent is called, and answers to | Veda |
 | Voice | Says whether the voice and the listener are on this computer, and fetches them where the system came without ([Speech](MODELS.md#speech)) | Part of the live system and of what is installed from it |
 | Answer when someone says its name | [Waking by name](#waking-by-name) | On |
-| Language model | A page of its own: a model on this computer ([Language models](MODELS.md)), or a model of Anthropic's or OpenAI's with your key for it ([A service's model](#a-services-model)) | A model on this computer |
+| Language model | A page of its own: a model on this computer ([Language models](MODELS.md)), or a model of Anthropic's or OpenAI's with your key for it ([A service's model](#a-services-model)). A server of your own is named as Veda starts, not here ([A server of your own](#a-server-of-your-own)) | A model on this computer |
 | Memory | A page of its own: what the agent remembers, and whether it learns ([Memory](#memory)) | Learning |
 | Advanced | How long a quiet conversation lasts; removes the voice's files, where they were fetched; the actions always allowed, to take back; the trusted folders, where the agent builds and runs programs without asking ([Consent and safety](#consent-and-safety)) | 40 seconds, no folders |
 
@@ -925,6 +998,7 @@ Any program may register, so the agent bounds what one says about itself
 | `validation/agent/` | The agent in Veda, with the script as its language model, and by voice with stand-ins for the voice and the listener: offline, free, deterministic ([Agentic Mode](AGENTIC.md#testing)'s among them, `agentic.vts`) | `cargo automation test --ui` |
 | `validation/ui/models-agent.vts` | The agent with a model on this computer (a stand-in for the engine): in writing, with its tools ([Language models](MODELS.md#testing)) | `cargo automation test --ui` |
 | `validation/ui/agent-anthropic.vts`, `agent-openai.vts` | The agent with a service's model (stand-ins for the services): in writing, with its tools, a call that does not fit, an answer declined or cut short, a refusal by the service, a picture shown to the model | `cargo automation test --ui` |
+| `validation/ui/agent-server.vts` | The agent with a model on a server of the user's own (a stand-in for it, which refuses a key, a picture and the function that shows pictures): in writing, with its tools, an answer that begins with a comment line, what the server says when it is busy | `cargo automation test --ui` |
 | `validation/ui/agent-log.vts` | What is said to the agent, and what it does with it, stays out of the system log: the user's words, a file's name and text, a command line, why an action failed, a reminder | `cargo automation test --ui` |
 | `validation/ui/agent-voice.vts` | A conversation by voice on this computer (stand-ins for the voice, the listener and the service): nothing by voice before speech is fetched, the greeting, a turn heard and answered aloud, talking over an answer, a nod, "wait" and "go on", a speaker waited for, a function called, a typed turn answered aloud, the model ending the conversation, the quiet end | `cargo automation test --ui` |
 | `validation/ui/agent-voice-name.vts` | Waking by name with the listener on this computer: talk that is not a call, the name alone, the name with a request | `cargo automation test --ui` |
@@ -962,8 +1036,11 @@ answer on the tests' web server (`agent.anthropic=http://{web}`,
 names the service and the model). A stand-in is sent the word `test` and
 never a key, so a test needs none; for those about a key that came with the
 system, every image has one that was made up, which `agent.keys-in=tests`
-has the agent take for it. Where no script plays the model, they
-answer by rule, from what was written last. They refuse what the services
+has the agent take for it. The stand-in for a server of the user's own is
+at `/v1/own` there (`agent.server=http://{web}/v1/own`,
+`agent.think=server:local`) and takes what OpenAI's takes, but refuses a
+request with a key in it, of whatever kind, or with a picture. Where no
+script plays the model, they answer by rule, from what was written last. They refuse what the services
 refuse: turns out of order, a call without what came of it right after, a
 thought given back in another conversation than its own, a picture that
 does not read as the kind it is said to be. They say the size of every
@@ -1018,7 +1095,13 @@ way there.
 * The listener is told the agent's name and hears it in most voices. In
   others it still writes what it hears: after a "hey", a name one letter
   off wakes the agent, another does not.
-* A model of OpenAI's is tested with a stand-in alone.
+* A model of OpenAI's is tested with a stand-in alone, and so is a server
+  of the user's own.
+* A server of the user's own is named on the kernel command line alone:
+  Settings does not set its address, and it cannot be given a key. An
+  answer that was stopped is still waited for by its connection until the
+  server begins it, for ten minutes at most; a server that answers one
+  request at a time answers the next one after it.
 * A model on this computer is not shown pictures: the engine is started
   without the second file such a model sees with. It is not offered
   `look_at_pictures`, and goes by the pictures' names.

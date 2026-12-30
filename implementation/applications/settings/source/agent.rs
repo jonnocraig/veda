@@ -942,7 +942,7 @@ impl AgentPage {
                 format!("{} needs your {} API key to answer.", c.name, service.info.name)
             }
             None if !s.configured => format!("{} cannot answer yet.", c.name),
-            None if matches!(models.local(c), Local::Nothing | Local::Coming(_)) => {
+            None if c.think_provider == LOCAL && matches!(models.local(c), Local::Nothing | Local::Coming(_)) => {
                 format!("{} needs a language model to answer.", c.name)
             }
             _ if !s.detail.is_empty() && matches!(s.state, AgentState::Error) => s.detail.clone(),
@@ -971,6 +971,7 @@ impl AgentPage {
                 (format!("{model} \u{00b7} {}", service.info.name), false)
             }
             Some((_, service)) => (format!("{} needs your API key", service.info.name), true),
+            None if c.think_provider == SERVER => (format!("{} \u{00b7} your server", c.think_model), false),
             None if c.think_provider != LOCAL => (c.think_model.clone(), false),
             None => match models.local(c) {
                 Local::Unknown => (LOCAL_NAME.into(), false),
@@ -999,6 +1000,13 @@ impl AgentPage {
                     true => format!("{} thinks with {its}'s {model}: {its} is sent the conversation.", c.name),
                     false => format!("{} is set to {its}'s {model}, and needs your {its} API key to answer.", c.name),
                 }
+            }
+            // Where it is was said as Veda started (`agent.server=`).
+            None if c.think_provider == SERVER => {
+                format!(
+                    "{} thinks with {}, on a server of your own, which is sent the conversation.",
+                    c.name, c.think_model
+                )
             }
             None => match models.local(c) {
                 Local::Unknown => format!("{} is set to a model on this computer: {here}.", c.name),
@@ -1402,6 +1410,10 @@ fn folded_words(allowed: usize, trusted: usize, holds: &[(bool, &str)]) -> Strin
 /// it that is whichever the models service has ready (`agent::local` in
 /// the agent service).
 pub const LOCAL: &str = "local";
+/// The provider that is a server of the user's own, which the kernel
+/// command line names (`agent.server=`): Settings says that the agent
+/// thinks with it, and does not set it.
+const SERVER: &str = "server";
 pub const LOCAL_MODEL: &str = "auto";
 /// What a model on this computer is called in the list of models.
 pub const LOCAL_NAME: &str = "A model on this computer";

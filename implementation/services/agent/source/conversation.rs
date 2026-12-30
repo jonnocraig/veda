@@ -69,10 +69,7 @@ impl Agent {
         if !enabled {
             self.set_state(AgentState::Off, "The agent is switched off in Settings.");
         } else if let Some(service) = service.filter(|_| !configured) {
-            self.set_state(
-                AgentState::Off,
-                &format!("Add your {} API key in Settings to talk with me.", service.name()),
-            );
+            self.set_state(AgentState::Off, &service.lacking());
         } else {
             self.set_state(AgentState::Asleep, "");
         }

@@ -67,6 +67,7 @@ use proto::shell::Mode;
 use runtime::object::Event;
 use runtime::println;
 use runtime::sync::Mutex;
+use runtime::time::Duration;
 
 use crate::conversation::ERROR_SHOWN_NS;
 use crate::remote::{Asked, Piece};
@@ -275,8 +276,8 @@ impl Agent {
         self.chat.last_ns = now;
         // A service's model has room for a long conversation: the oldest
         // turns are left out here alone, between two turns.
-        if self.config().service().is_some() {
-            self.chat.history.trim(think::HISTORY_CHARS);
+        if let Some(service) = self.config().service() {
+            self.chat.history.trim(service.history_chars());
         }
         if kind == Kind::Users {
             // Theirs comes with the moment it was written in: the time,
@@ -390,14 +391,20 @@ impl Agent {
             (s.endpoint(service).to_string(), s.sent_key(service))
         };
         let Some(key) = key else {
-            self.chat_failed(&format!("Add your {} API key in Settings to talk with me.", service.name()));
+            self.chat_failed(&service.lacking());
             return;
         };
+        // A server of the user's has as little room as a model on this
+        // computer: the oldest turns are left out before every request, as
+        // they are for one.
+        if !service.keyed() {
+            self.chat.history.trim(service.history_chars());
+        }
         // A service's models see: they are offered the pictures too.
-        let request =
-            service.request(&endpoint, &key, model, &self.chat.history, &self.chat.instructions, &tools::offered(true));
+        let offered = tools::offered(service.sees());
+        let request = service.request(&endpoint, &key, model, &self.chat.history, &self.chat.instructions, &offered);
         println!("asking {model} of {}'s ({} bytes)", service.name(), request.body.len());
-        let Some(asked) = Asked::start(request) else {
+        let Some(asked) = Asked::start(request, Duration::from_secs(service.patience_s())) else {
             self.chat_failed("The agent could not start an answer.");
             return;
         };
@@ -435,7 +442,7 @@ impl Agent {
             return;
         };
         println!("{model} of {}'s reads the instructions ahead ({} bytes)", service.name(), request.body.len());
-        self.chat.ahead = Asked::start(request);
+        self.chat.ahead = Asked::start(request, Duration::from_secs(service.patience_s()));
         self.chat.kept = Some((model, now));
     }
 
@@ -695,11 +702,13 @@ impl Agent {
             self.chat_rest();
             return;
         }
-        // A service's model wrote its arguments unchecked: a call that
-        // is not as the function takes it is not run, and the model is
-        // told why.
-        let sees = self.config().service().is_some();
-        let definitions = if sees { tools::definitions() } else { Vec::new() };
+        // A service's model wrote its arguments unchecked, and so did
+        // that of a server of the user's (which sees no pictures): a call
+        // that is not as the function takes it is not run, and the model
+        // is told why.
+        let service = self.config().service();
+        let sees = service.is_some_and(Service::sees);
+        let definitions = if service.is_some() { tools::definitions() } else { Vec::new() };
         for call in reply.calls {
             println!("call {} {}", call.name, said::start(&call.arguments, 200));
             // A model that was offered no pictures is shown none.
@@ -856,6 +865,9 @@ impl Agent {
         let (name, model) = (service.name(), self.config().think_model);
         println!("{name} did not answer: {said}");
         let said = match why {
+            // What a server of the user's says is for them to read: it is
+            // theirs to put right.
+            _ if !service.keyed() => format!("Your server did not answer: {}.", said.trim().trim_end_matches('.')),
             Why::Key => format!("{name} did not accept the key. Check it in Settings."),
             Why::Model => {
                 format!("{name} has no model called {model} for this key. Choose another in Settings.")

@@ -29,8 +29,8 @@ pub struct Config {
     /// What the agent is called and answers to.
     pub name: String,
     /// Who has the language model the agent thinks with: this computer
-    /// (`"local"`) or a service (`"anthropic"`, `"openai"`), and which
-    /// model of theirs.
+    /// (`"local"`), a service (`"anthropic"`, `"openai"`) or a server of
+    /// the user's own (`"server"`), and which model of theirs.
     pub think_provider: String,
     pub think_model: String,
     /// Listen for the agent's name while asleep.
@@ -88,7 +88,8 @@ impl Config {
     }
 
     /// The service whose model the agent thinks with, asked directly with
-    /// the user's own key for it (`crate::think`), if it is one.
+    /// the user's own key for it, or their own server, asked without one
+    /// (`crate::think`), if it is one.
     pub fn service(&self) -> Option<crate::think::Service> {
         crate::think::Service::of(&self.think_provider)
     }

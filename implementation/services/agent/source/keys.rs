@@ -37,6 +37,8 @@ pub fn file(service: Service) -> &'static str {
     match service {
         Service::Anthropic => "anthropic-key",
         Service::OpenAi => "openai-key",
+        // (Asked without a key: no file of this name is read or written.)
+        Service::Server => "server-key",
     }
 }
 

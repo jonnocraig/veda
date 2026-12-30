@@ -3,8 +3,9 @@
 
 //! The language model services the agent may think with beside a model on
 //! this computer (`crate::local`): Anthropic's and OpenAI's, each asked
-//! directly, with the user's own key for it. The part that decides
-//! without I/O: what each is sent, and what its answer means.
+//! directly, with the user's own key for it, and a server of the user's
+//! own that speaks OpenAI's protocol, asked without one. The part that
+//! decides without I/O: what each is sent, and what its answer means.
 //!
 //! The agent keeps the conversation itself whichever model answers
 //! ([`History`]), so the user may change the model in the middle of one.
@@ -12,6 +13,12 @@
 //! * **OpenAI** is sent the conversation as a model on this computer is
 //!   (`messages` with roles, `tools`), with the model's name, and answers
 //!   in the same pieces ([`Reply::push`]).
+//! * **A server of the user's own** ([`Service::Server`]: llama.cpp's,
+//!   Ollama, vLLM and others that speak Chat Completions) is sent what
+//!   OpenAI is, at the address the user gave, which may be plain HTTP: but
+//!   no key, and no pictures, as a model on this computer is sent none. It
+//!   may be slow ([`Service::patience_s`]), and what it refuses a request
+//!   with is for the user to read.
 //! * **Anthropic** is sent it in its own form ([`Service::request`]): the
 //!   instructions apart, each turn as blocks, what came of a call as a
 //!   block of the user's next turn. Its answer comes as events
@@ -24,7 +31,7 @@
 //!   ([`History::forget_thinking`]).
 //! * **The key** for a service goes to that service's own address, over
 //!   TLS, and nowhere else ([`Service::own`]): a test's stand-in is sent
-//!   the word "test".
+//!   the word "test", and the user's server nothing at all.
 //! * **Arguments** arrive as they are written, unchecked by the service
 //!   (so that a long one does not hold the answer up). A call whose
 //!   arguments are not what the function takes is not run: the model is
@@ -43,6 +50,7 @@ use crate::prompt::Instructions;
 /// ([`crate::config::Config::think_provider`]).
 pub const ANTHROPIC: &str = "anthropic";
 pub const OPENAI: &str = "openai";
+pub const SERVER: &str = "server";
 
 /// The version of Anthropic's API that is spoken here.
 const ANTHROPIC_VERSION: &str = "2026-10-21";
@@ -71,6 +79,12 @@ const FALLBACK: &str = "server-side-fallback-2026-07-01";
 /// the instructions and the functions: some 50 000 tokens. Such models
 /// have room for far more; this bounds what one answer costs.
 pub const HISTORY_CHARS: usize = 200_000;
+/// How long a service may take to begin its answer, and how long it may say
+/// nothing in the middle of one, in seconds ...
+const PATIENCE_S: u64 = 120;
+/// ... and a server of the user's own, which may have to load its model
+/// first, and may read the conversation on processors.
+const SERVER_PATIENCE_S: u64 = 600;
 /// For how long after it was last asked a service has kept what a model
 /// read: five minutes at Anthropic, less some time to ask again.
 pub const KEPT_NS: u64 = 270_000_000_000;
@@ -84,6 +98,9 @@ const MODELS: usize = 200;
 pub enum Service {
     Anthropic,
     OpenAi,
+    /// A server of the user's own that speaks OpenAI's Chat Completions,
+    /// at an address they give: asked without a key.
+    Server,
 }
 
 /// What a service is sent.
@@ -125,17 +142,19 @@ pub enum Why {
 }
 
 impl Service {
+    /// The services that are asked with a key of the user's.
     pub const ALL: [Service; 2] = [Service::Anthropic, Service::OpenAi];
 
     /// The service a provider's name stands for.
     pub fn of(provider: &str) -> Option<Service> {
-        Service::ALL.into_iter().find(|s| s.id() == provider)
+        Service::ALL.into_iter().chain([Service::Server]).find(|s| s.id() == provider)
     }
 
     pub fn id(self) -> &'static str {
         match self {
             Service::Anthropic => ANTHROPIC,
             Service::OpenAi => OPENAI,
+            Service::Server => SERVER,
         }
     }
 
@@ -144,30 +163,83 @@ impl Service {
         match self {
             Service::Anthropic => "Anthropic",
             Service::OpenAi => "OpenAI",
+            Service::Server => "your server",
         }
     }
 
     /// The model asked until the user chooses another: a fast one of the
-    /// lower prices, as a conversation wants.
+    /// lower prices, as a conversation wants. A server of the user's is
+    /// asked for the one it has, whatever it calls it.
     pub fn model(self) -> &'static str {
         match self {
             Service::Anthropic => "claude-haiku-5-5",
             Service::OpenAi => "gpt-4.1-mini",
+            Service::Server => "default",
         }
     }
 
-    /// Where the service is.
+    /// Where the service is. A server of the user's is where they say, and
+    /// nowhere until then.
     pub fn address(self) -> &'static str {
         match self {
             Service::Anthropic => "https://api.anthropic.com",
             Service::OpenAi => "https://api.openai.com",
+            Service::Server => "",
         }
+    }
+
+    /// Whether the service is asked with a key of the user's.
+    pub fn keyed(self) -> bool {
+        Service::ALL.contains(&self)
     }
 
     /// Whether `endpoint` is the service's own: the only place the user's
     /// key for it goes.
     pub fn own(self, endpoint: &str) -> bool {
-        endpoint == self.address()
+        self.keyed() && endpoint == self.address()
+    }
+
+    /// What the user is told where the agent lacks what it is asked with:
+    /// their key for it, or the address of their own server.
+    pub fn lacking(self) -> String {
+        match self {
+            Service::Server => String::from("I was not told where your server is (agent.server= as Veda starts)."),
+            _ => format!("Add your {} API key in Settings to talk with me.", self.name()),
+        }
+    }
+
+    /// Whether `address` may be that of a server of the user's: `http://`
+    /// or `https://`, a host, and at most a port and a path, in 200 visible
+    /// ASCII characters at most. Nothing that would carry a name and a
+    /// password, a query or a fragment.
+    pub fn valid_address(address: &str) -> bool {
+        let Some(rest) = address.strip_prefix("http://").or_else(|| address.strip_prefix("https://")) else {
+            return false;
+        };
+        let host = rest.split('/').next().unwrap_or_default();
+        !host.is_empty()
+            && address.len() <= 200
+            && address.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'@' | b'?' | b'#' | b'"' | b'\\'))
+    }
+
+    /// Whether its models are shown the pictures a function shows. Those of
+    /// the services see; of a server of the user's it is not known, so it
+    /// is sent none, and is not offered the function that shows them.
+    pub fn sees(self) -> bool {
+        self.keyed()
+    }
+
+    /// The most characters of conversation its model is given, beside the
+    /// instructions and the functions: a server of the user's runs a model
+    /// as this computer does, with as little room.
+    pub fn history_chars(self) -> usize {
+        if self.keyed() { HISTORY_CHARS } else { local::HISTORY_CHARS }
+    }
+
+    /// For how many seconds it may take to begin its answer, and may say
+    /// nothing in the middle of one, before it is given up.
+    pub fn patience_s(self) -> u64 {
+        if self.keyed() { PATIENCE_S } else { SERVER_PATIENCE_S }
     }
 
     /// A plausible key: 20 to 256 visible ASCII characters.
@@ -181,6 +253,8 @@ impl Service {
                 alloc::vec![("x-api-key", key.to_string()), ("anthropic-version", ANTHROPIC_VERSION.to_string())]
             }
             Service::OpenAi => alloc::vec![("Authorization", format!("Bearer {key}"))],
+            // No key goes to a server of the user's, whatever is given.
+            Service::Server => Vec::new(),
         }
     }
 
@@ -211,9 +285,10 @@ impl Service {
                     body: anthropic(model, history, instructions, definitions).into_bytes(),
                 }
             }
-            Service::OpenAi => {
-                // Its models see: the pictures go with the conversation.
-                let mut body = history.body(&instructions.whole(), &local::tools(definitions), true);
+            Service::OpenAi | Service::Server => {
+                // Where its models see, the pictures go with the
+                // conversation.
+                let mut body = history.body(&instructions.whole(), &local::tools(definitions), self.sees());
                 body["model"] = json!(model);
                 body["stream"] = json!(true);
                 // With the last piece, how many tokens the answer took.
@@ -256,7 +331,7 @@ impl Service {
         let endpoint = endpoint.trim_end_matches('/');
         let url = match self {
             Service::Anthropic => format!("{endpoint}/v1/models?limit=1000"),
-            Service::OpenAi => format!("{endpoint}/v1/models"),
+            Service::OpenAi | Service::Server => format!("{endpoint}/v1/models"),
         };
         Request { url, headers: self.headers(key), body: Vec::new() }
     }
@@ -264,7 +339,8 @@ impl Service {
     /// The models a service listed ([`Service::models`]) that the agent
     /// can think with, each with what people call it: at most [`MODELS`].
     /// OpenAI lists every model it has, whatever it is for, by its id
-    /// alone: those that converse are told by their names.
+    /// alone: those that converse are told by their names. A server of the
+    /// user's lists what they put there.
     pub fn listed(self, text: &str) -> Vec<(String, String)> {
         let Ok(v) = serde_json::from_str::<Value>(text) else { return Vec::new() };
         let mut models: Vec<(String, String)> = v["data"]
@@ -275,14 +351,14 @@ impl Service {
                 let id = m["id"].as_str().filter(|id| crate::config::valid_id(id))?;
                 let name = match self {
                     Service::Anthropic => m["display_name"].as_str().filter(|n| !n.is_empty()).unwrap_or(id),
-                    Service::OpenAi if converses(id) => id,
-                    Service::OpenAi => return None,
+                    Service::OpenAi if !converses(id) => return None,
+                    Service::OpenAi | Service::Server => id,
                 };
                 Some((id.to_string(), name.chars().filter(|c| !c.is_control()).take(80).collect()))
             })
             .take(MODELS)
             .collect();
-        if self == Service::OpenAi {
+        if self != Service::Anthropic {
             models.sort();
         }
         models
@@ -291,7 +367,7 @@ impl Service {
     /// Takes one event of an answer (its data, [`Events`]) into `reply`.
     pub fn heard(self, reply: &mut Reply, data: &str) -> Heard {
         match self {
-            Service::OpenAi => {
+            Service::OpenAi | Service::Server => {
                 if data.trim() == "[DONE]" {
                     return Heard::Done;
                 }

@@ -20,8 +20,10 @@
 //!
 //! What a service may send is bounded: an answer of more than
 //! [`ANSWER_BYTES`] is given up, as is one whose service says nothing for
-//! [`STALL`] (it sends a word of its own every few seconds while a model
-//! thinks).
+//! as long as it may (`::agent::think::Service::patience_s`: a service
+//! sends a word of its own every few seconds while a model thinks, and a
+//! server of the user's own may take minutes to load its model). Whatever
+//! it sends counts, a comment line of the stream too.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -35,10 +37,6 @@ use runtime::sync::Mutex;
 use runtime::time::Duration;
 use web::WebError;
 
-/// How long connecting and the first of the answer may take.
-const HEAD: Duration = Duration::from_secs(120);
-/// How long the service may say nothing in the middle of an answer.
-const STALL: Duration = Duration::from_secs(120);
 /// The most of an answer that is read.
 const ANSWER_BYTES: usize = 8 << 20;
 /// The most that is read of what a service refuses a request with.
@@ -75,14 +73,16 @@ pub(crate) struct Asked {
 }
 
 impl Asked {
-    /// Sends `request` on a thread of its own. `None` if the thread could
-    /// not be started.
-    pub(crate) fn start(request: Request) -> Option<Asked> {
+    /// Sends `request` on a thread of its own. Connecting and the first of
+    /// the answer may take `patience`, and so may the service's saying
+    /// nothing in the middle of one. `None` if the thread could not be
+    /// started.
+    pub(crate) fn start(request: Request, patience: Duration) -> Option<Asked> {
         let event = Event::create().ok()?;
         let signal = event.0.duplicate(None).ok().map(Event::from_handle)?;
         let line = Arc::new(Line { pieces: Mutex::new(VecDeque::new()), dropped: AtomicBool::new(false) });
         let theirs = line.clone();
-        runtime::thread::Builder::new().name("ask").spawn(move || ask(&request, &theirs, &signal)).ok()?;
+        runtime::thread::Builder::new().name("ask").spawn(move || ask(&request, patience, &theirs, &signal)).ok()?;
         Some(Asked { line, event })
     }
 
@@ -131,7 +131,7 @@ fn coming_up(e: &WebError, first: u64) -> bool {
 }
 
 /// The thread: sends the request and hands on what the service answers.
-fn ask(request: &Request, line: &Line, signal: &Event) {
+fn ask(request: &Request, patience: Duration, line: &Line, signal: &Event) {
     let put = |piece: Piece| {
         line.pieces.lock().push_back(piece);
         let _ = signal.signal();
@@ -140,7 +140,7 @@ fn ask(request: &Request, line: &Line, signal: &Event) {
     let first = runtime::time::now_ns();
     let mut waited = false;
     let mut stream = loop {
-        match web::http::send("POST", &request.url, &headers, &request.body, HEAD, STALL) {
+        match web::http::send("POST", &request.url, &headers, &request.body, patience, patience) {
             Ok(stream) => break stream,
             // Nobody waits for the answer once it is dropped.
             Err(e) if !line.dropped.load(Ordering::Acquire) && coming_up(&e, first) => {

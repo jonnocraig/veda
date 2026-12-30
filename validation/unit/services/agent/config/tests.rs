@@ -61,6 +61,7 @@ fn the_agent_asks_this_computer_or_a_service_it_knows() {
         ("local", true, None),
         ("anthropic", false, Some(crate::think::Service::Anthropic)),
         ("openai", false, Some(crate::think::Service::OpenAi)),
+        ("server", false, Some(crate::think::Service::Server)),
     ] {
         let c = with(provider);
         assert!(c.validate().is_ok(), "{provider}");

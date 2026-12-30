@@ -435,6 +435,132 @@ fn the_models_a_key_may_use_are_listed() {
     assert_eq!(Service::Anthropic.models("http://10.0.2.2:9/", "k").url, "http://10.0.2.2:9/v1/models?limit=1000");
 }
 
+/// No key of the user's goes to their own server, whatever the request is
+/// made with, and no picture: what it is sent is plain Chat Completions.
+#[test]
+fn a_server_of_the_users_is_sent_no_key_and_no_pictures() {
+    let server = Service::Server;
+    assert_eq!(Service::of("server"), Some(server));
+    assert!(!Service::ALL.contains(&server) && !server.keyed());
+    assert!(crate::config::valid_id(server.model()));
+    // No address is its own, a service's least of all.
+    for address in ["", "http://10.0.2.100:8080", "https://api.openai.com", "https://api.anthropic.com"] {
+        assert!(!server.own(address), "{address}");
+    }
+    let mut history = History::default();
+    history.written("What is in it?", "Sunday 20 December 2026, 18:02", "", "");
+    let look = Call { id: "call_1".into(), name: "open_app".into(), arguments: "{\"app\":\"x\"}".into() };
+    history.assistant(&Reply { calls: alloc::vec![look], ..Reply::default() });
+    let picture = crate::sight::Picture { name: "~/a.png".into(), width: 4, height: 2, jpeg: "QUJD".into() };
+    history.result_shown("call_1", "{\"ok\":true}", &[picture]);
+    let key = "sk-key-0123456789abcdef";
+    let sent = server.request("http://10.0.2.100:8080/", key, "local", &history, &brief(), &definitions());
+    assert_eq!(sent.url, "http://10.0.2.100:8080/v1/chat/completions");
+    for (name, value) in &sent.headers {
+        assert!(!name.eq_ignore_ascii_case("authorization") && !name.eq_ignore_ascii_case("x-api-key"), "{name}");
+        assert!(!value.contains(key), "{name}");
+    }
+    let text = String::from_utf8(sent.body.clone()).unwrap();
+    assert!(!text.contains(key) && !text.contains("image_url") && !text.contains("QUJD"), "{text}");
+    let body: Value = serde_json::from_slice(&sent.body).unwrap();
+    assert_eq!((&body["model"], &body["stream"]), (&json!("local"), &json!(true)));
+    assert_eq!(body["stream_options"]["include_usage"], true);
+    // The instructions, the turn, the call and what came of it, with
+    // nothing beside what such a message has; then the functions.
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0], json!({ "role": "system", "content": "Be brief.\nThe user is Alex." }));
+    assert_eq!(messages[1]["role"], "user");
+    assert!(messages[1]["content"].as_str().unwrap().ends_with("\nWhat is in it?"));
+    assert_eq!(messages[1].as_object().unwrap().len(), 2);
+    let called = json!({ "id": "call_1", "type": "function",
+        "function": { "name": "open_app", "arguments": "{\"app\":\"x\"}" } });
+    assert_eq!(messages[2], json!({ "role": "assistant", "content": "", "tool_calls": [called] }));
+    assert_eq!(messages[3], json!({ "role": "tool", "tool_call_id": "call_1", "content": "{\"ok\":true}" }));
+    assert_eq!(body["tools"][1], json!({ "type": "function", "function": definitions()[1].clone() }));
+    // Its models are asked for without one too, and nothing is read ahead.
+    let models = server.models("http://10.0.2.100:8080", key);
+    assert_eq!(models.url, "http://10.0.2.100:8080/v1/models");
+    assert!(models.headers.is_empty());
+    assert!(server.ahead("http://10.0.2.100:8080", key, "local", &brief(), &definitions()).is_none());
+}
+
+/// It answers as OpenAI does, in its own time: a server that loads its
+/// model first says that it is there meanwhile, and one that is busy says
+/// so in words of its own.
+#[test]
+fn a_server_of_the_users_answers_in_its_own_time() {
+    let server = Service::Server;
+    let mut reply = Reply::default();
+    // As llama.cpp's server answers: what the model thinks apart, a call
+    // piece by piece, and how fast it went.
+    let delta = |delta: Value| json!({ "choices": [{ "index": 0, "delta": delta, "finish_reason": null }] });
+    let call = |function: Value| delta(json!({ "tool_calls": [{ "index": 0, "function": function }] }));
+    let mut begins = call(json!({ "name": "open_app", "arguments": "{\"app\":" }));
+    begins["choices"][0]["delta"]["tool_calls"][0]["id"] = json!("abc");
+    let ends = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+        "timings": { "prompt_n": 900, "predicted_n": 12, "predicted_per_second": 30.5 } });
+    for piece in [
+        delta(json!({ "role": "assistant", "content": null })),
+        delta(json!({ "reasoning_content": "Hm." })),
+        delta(json!({ "content": "One moment." })),
+        begins,
+        call(json!({ "arguments": "\"editor\"}" })),
+        ends,
+    ] {
+        assert_eq!(server.heard(&mut reply, &piece.to_string()), Heard::More, "{piece}");
+    }
+    assert_eq!(server.heard(&mut reply, "[DONE]"), Heard::Done);
+    let reply = reply.finish(1);
+    assert_eq!((reply.text.as_str(), reply.end), ("One moment.", End::Whole));
+    let called = Call { id: "abc".into(), name: "open_app".into(), arguments: "{\"app\":\"editor\"}".into() };
+    assert_eq!(reply.calls, [called]);
+    assert_eq!((reply.tokens, reply.read), (Some(12), Some(900)));
+    // Comment lines are no events: they say that the server is there.
+    let (mut events, mut out) = (Events::default(), Vec::new());
+    assert!(events.push(b": keep-alive\n\n:\n\n: loading 40%\r\n\r\ndata: [DONE]\n\n", &mut out));
+    assert_eq!(out, ["[DONE]"]);
+    // It may take longer than a service, has less room, and sees nothing.
+    assert!(server.patience_s() >= 300 && server.patience_s() > Service::OpenAi.patience_s());
+    assert!(server.history_chars() < Service::OpenAi.history_chars());
+    assert!(!server.sees() && Service::OpenAi.sees() && Service::Anthropic.sees());
+    // What it refuses with is told as it said it: plain, or as OpenAI
+    // says an error.
+    assert_eq!(server.refused(503, "Loading model\n"), (Why::Busy, String::from("Loading model")));
+    let unavailable = json!({ "error": { "code": 503, "message": "Loading model", "type": "unavailable_error" } });
+    assert_eq!(server.refused(503, &unavailable.to_string()).1, "Loading model");
+    assert_eq!(server.refused(400, "the request exceeds the available context size").0, Why::Other);
+}
+
+#[test]
+fn a_servers_address_is_http_or_https_and_no_more() {
+    for address in ["http://10.0.2.100:8080", "https://models.example", "http://host:1/", "http://host:8080/api"] {
+        assert!(Service::valid_address(address), "{address}");
+    }
+    let long = alloc::format!("http://{}", "h".repeat(200));
+    for address in [
+        "",
+        "10.0.2.100:8080",
+        "ftp://host",
+        "http://",
+        "http:///v1",
+        "http://user:secret@host",
+        "http://host/?key=1",
+        "http://host/#a",
+        "http://ho st",
+        &long,
+    ] {
+        assert!(!Service::valid_address(address), "{address}");
+    }
+    // What the user is told where the agent cannot ask.
+    assert!(Service::Server.lacking().contains("agent.server="));
+    assert!(Service::OpenAi.lacking().contains("OpenAI API key"));
+    // It lists what the user put there, whatever it is called.
+    let listed = json!({ "object": "list", "data": [{ "id": "local" }, { "id": "bad id" }, { "id": "gemma-3" }] });
+    let ids: Vec<String> = Service::Server.listed(&listed.to_string()).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["gemma-3", "local"]);
+}
+
 #[test]
 fn arguments_are_checked_before_a_function_runs() {
     let call = |name: &str, arguments: &str| Call { id: "c".into(), name: name.into(), arguments: arguments.into() };

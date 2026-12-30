@@ -1,0 +1,67 @@
+# SPDX-FileCopyrightText: © 2026 Vahid Mohammadi
+# SPDX-License-Identifier: GPL-3.0-only
+
+# The agent with a model on a server of the user's own that speaks
+# OpenAI's Chat Completions (1280x800; documentation/AGENT.md), as
+# llama.cpp's server and others do: `agent.server=` says where it is, over
+# plain HTTP, and `agent.think=server:local` names its model. A stand-in
+# on the host answers for it (automation/source/thinktest.rs), which
+# refuses a request that carries a key, a picture or the function that
+# shows pictures: the agent sends such a server none of them. Every
+# answer begins with a comment line, as a server says that it is there
+# while it loads its model. A function the model calls runs, and the
+# model goes on with what came of it. What the server says when it is
+# busy, in plain text, is what the user reads.
+web-server
+memory 4096
+boot-cmdline "run=terminal agent.think=server:local agent.server=http://{web}/v1/own agent.log-words"
+fail-on "PANIC"
+fail-on "waking ("
+# The stand-in's answer to a key, a picture or that function.
+fail-on "did not answer: 400"
+wait-serial "desktop ready" 90
+wait-serial "agent: asking your server at http://" 30
+wait-serial "started terminal" 60
+wait-serial "state: Asleep" 30
+key meta_l-a
+wait-serial "the shell shows the agentic mode" 20
+wait 3
+type "Hello there"
+key ret
+wait-serial "user (typed): Hello there" 20
+wait-serial "agent: asking local of your server's" 30
+wait-serial "agent: agent: You said: Hello there [2 messages; local; it was " 60
+wait-serial "state: Asleep" 30
+# A function the model calls, and what it makes of the result.
+checkpoint
+type "call get_status {}"
+key ret
+wait-serial "agent: call get_status {}" 60
+wait-serial "agent: result get_status" 60
+wait-serial "agent: agent: The tool said:" 60
+wait-serial "state: Asleep" 30
+# The conversation goes on: the server is given the turns before.
+checkpoint
+type "And again"
+key ret
+wait-serial "agent: agent: You said: And again [8 messages" 60
+wait-serial "state: Asleep" 30
+# Its model sees no pictures: the function that shows them is not run.
+checkpoint
+type 'call look_at_pictures {"pictures":"~/Pictures/Lighthouse.jpg"}'
+key ret
+wait-serial "agent: refused: this model does not see" 60
+wait-serial "agent: agent: The tool said:" 60
+wait-serial "state: Asleep" 30
+# What the server says when it is busy is what the user reads.
+checkpoint
+type "status 503 now"
+key ret
+wait-serial "agent: your server did not answer: 503 Loading model" 60
+wait-serial "Your server did not answer: 503 Loading model." 20
+wait-serial "state: Asleep" 60
+checkpoint
+type "Hello again"
+key ret
+wait-serial "agent: agent: You said: Hello again [" 60
+wait-serial "state: Asleep" 30
