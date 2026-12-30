@@ -128,8 +128,10 @@ jobs:
         with:
           path: ${{ env.HEAVY_BUILDS }}
           key: ${{ steps.key.outputs.key }}
+      # Also what a build that failed had finished: a download refused after
+      # the toolchain was built must not cost the toolchain.
       - name: Keep them unfinished
-        if: failure() && steps.build.outputs.unfinished == 'true'
+        if: failure() && steps.build.conclusion == 'failure'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.HEAVY_BUILDS }}
