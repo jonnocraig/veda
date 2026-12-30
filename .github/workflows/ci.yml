@@ -26,10 +26,14 @@ jobs:
       qemu: qemu-system-x86 ovmf
       kvm: true
 
-  # The runners are PCs: QEMU emulates the processor.
+  # The runners are PCs: QEMU emulates the processor. Not for the branch
+  # the trial image is built on (.github/workflows/image.yml), which is
+  # AMD64's alone: its heavy builds would take the cache's room.
   arm64:
     name: ARM64
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      (github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository)
+      && github.ref_name != 'jonnocraig/own-model-server'
     uses: ./.github/workflows/architecture.yml
     with:
       architecture: arm64
