@@ -192,7 +192,10 @@ million pixels the rate drops (56 Hz at 3840x2160).
   Wi-Fi network first); `driver-virtual-machine=off` starts no
   [driver VM](DRIVERVM.md); `startup-sound=off` (also in an image's
   `BOOT.CFG`) leaves out the startup sound, as the scripts that record the
-  sound output or feed it to the microphone do.
+  sound output or feed it to the microphone do;
+  `agent.server=http://HOST:PORT agent.think=server:NAME` has the agent
+  think with a model on a server of your own
+  ([The agent](AGENT.md#a-server-of-your-own)).
 
 ## The live system
 
@@ -377,7 +380,14 @@ the run, with its number.
   builds the tests: a new release's new lints would fail code that nobody
   changed. The heavy builds (the toolchain, the driver VM's Linux and Mesa)
   are made there once for their ports, which takes hours, and kept in the
-  workflow's cache.
+  workflow's cache. A second workflow, **Image**
+  (`.github/workflows/image.yml`, started by hand), takes them from that
+  cache, writes the live system for AMD64 with kernel arguments of the
+  caller's, by default those of
+  [a server of your own](AGENT.md#a-server-of-your-own), keeps the image
+  with its SHA-256 as the run's artifact, and starts it once in QEMU
+  without the driver VM, keeping the serial log and a screenshot. Its
+  image has no browser and no Python, which the runners do not build.
 
 ```bash
 cargo automation script documentation/screenshots.vts                         # the README's screenshots

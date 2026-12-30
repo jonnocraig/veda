@@ -1,0 +1,146 @@
+# SPDX-FileCopyrightText: © 2026 Vahid Mohammadi
+# SPDX-License-Identifier: GPL-3.0-only
+
+# Writes the live system for AMD64 with kernel arguments of the caller's,
+# keeps it with its SHA-256, and starts it once in QEMU: by hand (Actions,
+# Image, Run workflow), and whenever this file changes. By default the
+# arguments have the agent think with a model on a server of the user's own
+# at an address QEMU's user network forwards (documentation/AGENT.md, "A
+# server of your own").
+#
+# It makes no heavy build: it takes the newest that CI has kept for AMD64
+# (.github/workflows/architecture.yml), so CI runs first on a new branch.
+# The runners build neither the web engine nor Python, so the image has no
+# browser and no Python, and no voice or listener unless it is asked for.
+# They cannot run the driver VM either (architecture.yml), so the image is
+# started without it, and so without a network: the start shows that the
+# system comes up and what the agent was told, not that a server answers.
+
+name: Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      cmdline:
+        description: Kernel arguments the image starts with
+        type: string
+        default: agent.server=http://10.0.2.100:8080 agent.think=server:local
+      speech:
+        description: The voice and the listener in the image (964 MiB of models)
+        type: boolean
+        default: false
+  push:
+    paths:
+      - .github/workflows/image.yml
+
+permissions:
+  contents: read
+  # The caches are listed, to find the heavy builds.
+  actions: read
+
+env:
+  VEDA_ARCHITECTURE: amd64
+  CMDLINE: ${{ inputs.cmdline || 'agent.server=http://10.0.2.100:8080 agent.think=server:local' }}
+  SPEECH: ${{ inputs.speech && '--speech' || '--no-speech' }}
+  # As architecture.yml has them.
+  PACKAGES: >-
+    build-essential bc curl rsync m4 flex bison meson ninja-build cmake nasm libgmp-dev libmpfr-dev
+    libmpc-dev python3 python3-mako python3-packaging python3-yaml
+  HEAVY_BUILDS: |
+    target/toolchain
+    target/linux
+
+jobs:
+  image:
+    name: Live image for AMD64
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      # The heavy builds and Cargo's beside them outgrow the runner's free
+      # space, as in architecture.yml.
+      - name: Make room
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Install QEMU and the build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends $PACKAGES qemu-system-x86 ovmf
+          rustup toolchain install
+      - name: Give the runner KVM
+        run: |
+          if [ ! -e /dev/kvm ]; then echo "::error::This runner has no KVM."; exit 1; fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm --settle
+          if [ ! -w /dev/kvm ]; then echo "::error::/dev/kvm is not writable: $(ls -l /dev/kvm)"; exit 1; fi
+      # The newest that CI kept whole: one it had to stop is kept too, as
+      # unfinished, for its next run to go on with.
+      - name: Find the heavy builds
+        id: heavy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          key=$(gh cache list --repo "$GITHUB_REPOSITORY" --key "heavy-builds-$VEDA_ARCHITECTURE-" \
+            --sort created_at --order desc --limit 100 --json key \
+            --jq '[.[].key | select(contains("-unfinished-") | not)][0] // empty')
+          if [ -z "$key" ]; then
+            echo "::error::CI has kept no heavy builds for $VEDA_ARCHITECTURE yet: let it finish on this branch first."
+            exit 1
+          fi
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore the heavy builds
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.HEAVY_BUILDS }}
+          key: ${{ steps.heavy.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Write the image
+        run: |
+          mkdir -p "$RUNNER_TEMP/image"
+          name="veda-$(git rev-parse --short HEAD)-amd64.iso"
+          cargo automation iso $SPEECH --cmdline "$CMDLINE" --out "$RUNNER_TEMP/image/$name"
+          cd "$RUNNER_TEMP/image"
+          sha256sum "$name" | tee SHA256SUMS
+          {
+            echo "### The image"
+            echo
+            echo "- File: \`$name\`, $(stat --format=%s "$name") bytes"
+            echo "- SHA-256: \`$(cut -d ' ' -f 1 SHA256SUMS)\`"
+            echo "- Kernel arguments: \`live $CMDLINE\`"
+            echo "- Built with \`$SPEECH\`, without the browser and Python"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the image
+        uses: actions/upload-artifact@v7
+        with:
+          name: veda-image-amd64
+          path: ${{ runner.temp }}/image
+          compression-level: 1
+          if-no-files-found: error
+      # As a PC starts a stick with it, but without the driver VM. The same
+      # system, written to a stick of the script's own with that one
+      # argument more.
+      - name: Start it in QEMU
+        continue-on-error: true
+        run: |
+          cat > "$RUNNER_TEMP/start.vts" <<'EOF'
+          live
+          memory 6144
+          boot-cmdline "driver-virtual-machine=off"
+          wait-serial "is here (thinks with" 300
+          wait 60
+          shot target/veda/image.png
+          EOF
+          cargo automation script "$RUNNER_TEMP/start.vts" $SPEECH --net none --cmdline "$CMDLINE"
+          echo "What the agent said as it started:"
+          grep --text "agent: " target/veda/serial.log | head -n 20
+      - name: Keep the log and the screen
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: veda-image-amd64-start
+          path: |
+            target/veda/serial.log
+            target/veda/*.png
+          if-no-files-found: ignore
